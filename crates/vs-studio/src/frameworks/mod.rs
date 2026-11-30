@@ -741,14 +741,18 @@ mod tests {
                         assert!(inputs.contains(key), "{what}: undeclared input '{key}'");
                     }
                 }
-                for marker in ["vs_step(\"", "vs_progress(\""] {
+                for marker in ["vs_step(\"", "vs_best_effort(\"", "vs_progress(\""] {
                     for id in quoted_after(&source, marker) {
                         assert!(steps.contains(id), "{what}: undeclared step '{id}'");
                     }
                 }
                 // Every declared step and parameter is used by the script.
                 for id in &steps {
-                    assert!(source.contains(&format!("vs_step(\"{id}\")")), "{what}: {id}");
+                    assert!(
+                        source.contains(&format!("vs_step(\"{id}\")"))
+                            || source.contains(&format!("vs_best_effort(\"{id}\")")),
+                        "{what}: {id}"
+                    );
                 }
                 for key in &params {
                     assert!(source.contains(&format!("PARAMS[\"{key}\"]")), "{what}: {key}");
