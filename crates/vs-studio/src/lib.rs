@@ -11,7 +11,7 @@ pub mod runner;
 
 pub use colab_runner::ColabRunner;
 pub use job::{Artifact, Job, JobState, StepState, StepStatus};
-pub use manager::{CreateJob, EventSink, InputSource, JobEvent, JobManager, LogChunk};
+pub use manager::{CreateJob, EventSink, InputSource, JobEvent, JobManager, JobOptions, LogChunk};
 pub use runner::{ExecOutcome, LineSink, Provisioned, Runner};
 
 /// Re-exported so the shell reports one engine version.

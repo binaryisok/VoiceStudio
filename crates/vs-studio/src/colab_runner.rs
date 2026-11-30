@@ -5,7 +5,8 @@
 //! travel in numbered parts that a small Python helper splits or joins on the
 //! VM, so memory stays bounded on both sides.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -28,11 +29,48 @@ const HELPER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[derive(Clone)]
 pub struct ColabRunner {
     sessions: SessionManager,
+    /// Session -> endpoint of VMs whose release Colab did not confirm. The
+    /// session manager forgets a session before it unassigns, so a retried
+    /// `release` unassigns the remembered endpoint directly.
+    unconfirmed: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl ColabRunner {
     pub fn new(sessions: SessionManager) -> Self {
-        Self { sessions }
+        Self { sessions, unconfirmed: Arc::default() }
+    }
+
+    async fn download_to(&self, session: &str, remote: &str, local: &Path) -> Result<u64> {
+        let size = self.remote_size(session, remote).await?;
+        if size.is_none_or(|size| size <= PART_BYTES) {
+            let bytes = self.sessions.download_file(session, remote).await?;
+            tokio::fs::write(local, &bytes).await?;
+            return Ok(bytes.len() as u64);
+        }
+        let lines = self.helper(session, &split_code(remote, PART_BYTES)).await?;
+        let parts = lines
+            .iter()
+            .find_map(|line| line.strip_prefix(PARTS_MARKER))
+            .and_then(|count| count.trim().parse::<usize>().ok())
+            .ok_or_else(|| {
+                Error::runtime(
+                    None,
+                    "The VM did not report how many parts the file was split into.",
+                )
+            })?;
+        let mut out = tokio::fs::File::create(local).await?;
+        let mut total = 0u64;
+        for index in 0..parts {
+            let part = part_name(remote, index);
+            let bytes = self.sessions.download_file(session, &part).await?;
+            out.write_all(&bytes).await?;
+            total += bytes.len() as u64;
+            if let Err(error) = self.sessions.delete_file(session, &part).await {
+                tracing::debug!("Could not delete {part} on the VM: {error}");
+            }
+        }
+        out.flush().await?;
+        Ok(total)
     }
 
     async fn run_cell(
@@ -162,49 +200,52 @@ impl Runner for ColabRunner {
         self.run_cell(session, script, EXEC_TIMEOUT, on_line).await
     }
 
+    /// The file is written next to `local` and renamed into place once complete,
+    /// so a failed or interrupted transfer never leaves a truncated file behind.
     async fn download(&self, session: &str, remote: &str, local: &Path) -> Result<u64> {
         if let Some(parent) = local.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let size = self.remote_size(session, remote).await?;
-        if size.is_none_or(|size| size <= PART_BYTES) {
-            let bytes = self.sessions.download_file(session, remote).await?;
-            tokio::fs::write(local, &bytes).await?;
-            return Ok(bytes.len() as u64);
-        }
-        let lines = self.helper(session, &split_code(remote, PART_BYTES)).await?;
-        let parts = lines
-            .iter()
-            .find_map(|line| line.strip_prefix(PARTS_MARKER))
-            .and_then(|count| count.trim().parse::<usize>().ok())
-            .ok_or_else(|| {
-                Error::runtime(
-                    None,
-                    "The VM did not report how many parts the file was split into.",
-                )
-            })?;
-        let mut out = tokio::fs::File::create(local).await?;
-        let mut total = 0u64;
-        for index in 0..parts {
-            let part = part_name(remote, index);
-            let bytes = self.sessions.download_file(session, &part).await?;
-            out.write_all(&bytes).await?;
-            total += bytes.len() as u64;
-            if let Err(error) = self.sessions.delete_file(session, &part).await {
-                tracing::debug!("Could not delete {part} on the VM: {error}");
+        let partial = partial_path(local);
+        let result = self.download_to(session, remote, &partial).await;
+        match result {
+            Ok(size) => {
+                tokio::fs::rename(&partial, local).await?;
+                Ok(size)
+            }
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&partial).await;
+                Err(error)
             }
         }
-        out.flush().await?;
-        Ok(total)
     }
 
+    /// Safe to call again after a failure: the retry unassigns the VM that
+    /// Colab did not confirm releasing.
     async fn release(&self, session: &str) -> Result<()> {
+        let pending = lock(&self.unconfirmed).get(session).cloned();
+        if let Some(endpoint) = pending {
+            return match self.sessions.client().unassign(&endpoint).await {
+                // 404: the VM is gone already.
+                Err(error) if error.status() != Some(404) => Err(error),
+                _ => {
+                    lock(&self.unconfirmed).remove(session);
+                    Ok(())
+                }
+            };
+        }
+        let endpoint = self.sessions.view(session).ok().map(|view| view.endpoint);
         match self.sessions.stop(session, true).await {
             Ok(outcome) if outcome.released => Ok(()),
-            Ok(outcome) => Err(Error::runtime(
-                None,
-                outcome.warning.unwrap_or_else(|| "Colab did not confirm the release.".into()),
-            )),
+            Ok(outcome) => {
+                if let Some(endpoint) = endpoint.filter(|endpoint| !endpoint.is_empty()) {
+                    lock(&self.unconfirmed).insert(session.to_owned(), endpoint);
+                }
+                Err(Error::runtime(
+                    None,
+                    outcome.warning.unwrap_or_else(|| "Colab did not confirm the release.".into()),
+                ))
+            }
             // Already gone.
             Err(Error::NotFound(_)) => Ok(()),
             Err(error) => Err(error),
@@ -218,6 +259,13 @@ impl Runner for ColabRunner {
 struct Buffer {
     pending: String,
     error: Option<String>,
+}
+
+/// Where a download is written before it is complete: `model.zip.partial`.
+fn partial_path(local: &Path) -> PathBuf {
+    let mut name = local.file_name().unwrap_or_default().to_os_string();
+    name.push(".partial");
+    local.with_file_name(name)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -341,6 +389,11 @@ mod tests {
     fn ansi_codes_are_removed() {
         assert_eq!(strip_ansi("\u{1b}[0;31mError\u{1b}[0m: boom"), "Error: boom");
         assert_eq!(strip_ansi("plain"), "plain");
+    }
+
+    #[test]
+    fn partial_downloads_sit_next_to_the_target() {
+        assert_eq!(partial_path(Path::new("/a/b/m.zip")), Path::new("/a/b/m.zip.partial"));
     }
 
     #[test]

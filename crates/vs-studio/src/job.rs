@@ -91,6 +91,10 @@ pub struct Job {
     pub error: Option<String>,
     pub session: Option<String>,
     pub colab_url: Option<String>,
+    /// The job finished but its Colab VM is still allocated: kept on request,
+    /// kept so an undownloaded model is not lost, or its release failed.
+    #[serde(default)]
+    pub session_kept: bool,
     pub gpu_info: Option<Value>,
     pub artifacts: Vec<Artifact>,
     pub created_at: f64,
@@ -247,6 +251,7 @@ mod tests {
             error: None,
             session: None,
             colab_url: None,
+            session_kept: false,
             gpu_info: None,
             artifacts: Vec::new(),
             created_at: 0.0,

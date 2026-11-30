@@ -3,10 +3,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use tokio::task::AbortHandle;
 use vs_engine::{Engine, ErrorPayload};
 use vs_studio::JobManager;
+
+/// How long app exit waits for running jobs to release their VMs.
+const JOB_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 /// What a failed command returns to the webview: `{ code, message, status? }`.
 pub type CmdResult<T> = Result<T, ErrorPayload>;
@@ -62,11 +66,13 @@ impl AppState {
         }
     }
 
-    /// Stop local background work (app exit). Jobs still running are not
-    /// stopped here: on the next launch they show as failed with a pointer
-    /// to the Colab runtime that may still be allocated.
+    /// App exit: cancel running jobs so their Colab VMs are released (jobs
+    /// that are downloading results get to finish), waiting at most
+    /// `JOB_SHUTDOWN_GRACE`; then stop local background work. Jobs still
+    /// unfinished are recovered on the next launch.
     pub fn shutdown(&self) {
         self.set_login(None);
+        tauri::async_runtime::block_on(self.jobs.shutdown(JOB_SHUTDOWN_GRACE));
         self.engine.shutdown();
     }
 }

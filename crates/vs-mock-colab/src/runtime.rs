@@ -171,7 +171,16 @@ async fn get_contents(
     Query(query): Params,
 ) -> Response {
     let mut mock = state.lock().expect("mock state");
+    let failing = mock.fail_file_reads > 0;
     let runtime = runtime_or_return!(mock, endpoint, headers, query);
+    let is_file = runtime
+        .files
+        .get(path.trim_matches('/'))
+        .is_some_and(|file| !matches!(file, MockFile::Directory));
+    if failing && is_file && query.get("content").map(String::as_str) != Some("0") {
+        mock.fail_file_reads -= 1;
+        return (StatusCode::SERVICE_UNAVAILABLE, "backend unavailable").into_response();
+    }
     read(runtime, &path, &query)
 }
 

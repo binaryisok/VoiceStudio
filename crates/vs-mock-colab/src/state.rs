@@ -126,6 +126,8 @@ pub struct MockState {
     pub denied_accelerators: HashSet<String>,
     pub unassigned: Vec<String>,
     pub keepalives: HashMap<String, usize>,
+    /// Answer this many upcoming unassign POSTs with 503 (a flaky release).
+    pub fail_unassigns: usize,
     /// Delay keep-alive answers (simulates a VM that does not reply in time).
     pub keepalive_delay_ms: u64,
     /// Whether the user already granted Drive / Cloud consent.
@@ -144,6 +146,9 @@ pub struct MockState {
     pub runtimes: HashMap<String, MockRuntime>,
     /// Files every newly assigned runtime starts with (besides the defaults).
     pub new_runtime_files: BTreeMap<String, MockFile>,
+    /// Answer this many upcoming file reads (not directory listings) with 503
+    /// (a flaky download).
+    pub fail_file_reads: usize,
     /// `(endpoint, cols, rows)` for every terminal resize.
     pub tty_resizes: Vec<(String, u64, u64)>,
     /// Every command line entered in a terminal.
@@ -185,6 +190,7 @@ impl MockState {
             denied_accelerators: HashSet::new(),
             unassigned: Vec::new(),
             keepalives: HashMap::new(),
+            fail_unassigns: 0,
             keepalive_delay_ms: 0,
             drive_consent: true,
             propagations: Vec::new(),
@@ -211,6 +217,7 @@ impl MockState {
 
             runtimes: HashMap::new(),
             new_runtime_files: BTreeMap::new(),
+            fail_file_reads: 0,
             tty_resizes: Vec::new(),
             tty_commands: Vec::new(),
 

@@ -254,6 +254,13 @@ pub fn job_cancel(state: State<'_, AppState>, id: String) -> CmdResult<Job> {
     state.jobs.cancel(&id).map_err(Into::into)
 }
 
+/// Fetch the files a failed job could not download from its kept Colab VM.
+/// Async so the job's task starts inside the runtime.
+#[tauri::command]
+pub async fn job_retry_downloads(state: State<'_, AppState>, id: String) -> CmdResult<Job> {
+    state.jobs.retry_downloads(&id).map_err(Into::into)
+}
+
 #[tauri::command]
 pub fn job_delete(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     state.jobs.delete(&id).map_err(Into::into)
