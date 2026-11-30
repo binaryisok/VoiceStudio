@@ -14,6 +14,11 @@ VoiceStudio is a desktop app (Rust + Tauri v2) with a Python backend. It trains 
 |---|---|---|---|
 | **F5-TTS** (`SWivid/F5-TTS` 1.2.0, `F5TTS_v1_Base`) | Fine-tune on your recordings (pipeline from `NoteBook/F5_TTS_G4_Voice_Cloning.ipynb`) | Text-to-speech with a trained voice, or zero-shot from a 5–12 s clip | Demucs vocal isolation, test sample |
 | **RVC** (Applio 3.7.2) | Train a voice-conversion model + retrieval index | Convert a recording or song into the voice | Demucs vocal isolation |
+| **Kokoro** (`kokoro` 0.9.4, Kokoro-82M) | Fit a custom voice tensor to a recording (stock-voice blend + speaker-similarity search; Kokoro has no public training code) | Text-to-speech with a fitted voice or one of 54 built-in voices | Demucs vocal isolation, test sample |
+| **XTTS-v2** (`coqui-tts` 0.28.0) | Fine-tune the XTTS-v2 GPT on your recordings | Multilingual text-to-speech with a trained voice, or zero-shot from a 6–30 s clip | Demucs vocal isolation, test sample |
+| **Seed-VC** (`Plachtaa/seed-vc`, pinned commit) | Fine-tune the diffusion transformer (speech or singing model) | Convert a recording or song, zero-shot from a 1–25 s clip or with a trained voice | Demucs vocal isolation |
+
+All three new frameworks run on a free-tier T4. XTTS-v2 weights are under the Coqui Public Model License (non-commercial use only).
 
 To add a framework, create a `Framework` in `backend/voicestudio_backend/frameworks/` (it declares steps, parameters and inputs, and the UI renders them automatically) and a script in `frameworks/remote/`.
 

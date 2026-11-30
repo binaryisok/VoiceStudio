@@ -13,7 +13,10 @@ use vs_engine::{Error, Result};
 use crate::remote;
 
 mod f5_tts;
+mod kokoro;
 mod rvc;
+mod seed_vc;
+mod xtts;
 
 /// GPUs a job can ask for, as the UI shows them.
 pub const GPU_CHOICES: &[&str] = &["T4", "L4", "G4", "A100", "H100"];
@@ -358,7 +361,15 @@ fn ascii_json(value: &Value) -> String {
 /// Every framework VoiceStudio can run.
 pub fn all() -> &'static [Framework] {
     static ALL: OnceLock<Vec<Framework>> = OnceLock::new();
-    ALL.get_or_init(|| vec![f5_tts::definition(), rvc::definition()])
+    ALL.get_or_init(|| {
+        vec![
+            f5_tts::definition(),
+            rvc::definition(),
+            kokoro::definition(),
+            xtts::definition(),
+            seed_vc::definition(),
+        ]
+    })
 }
 
 pub fn get(id: &str) -> Result<&'static Framework> {
@@ -379,9 +390,9 @@ mod tests {
     }
 
     #[test]
-    fn registry_lists_both_frameworks() {
+    fn registry_lists_every_framework() {
         let ids: Vec<&str> = all().iter().map(|framework| framework.id).collect();
-        assert_eq!(ids, ["f5_tts", "rvc"]);
+        assert_eq!(ids, ["f5_tts", "rvc", "kokoro", "xtts_v2", "seed_vc"]);
         assert!(get("nope").is_err());
         for framework in all() {
             assert_eq!(framework.tasks.len(), 2);
@@ -551,5 +562,199 @@ mod tests {
                 .is_ok_and(|output| output.status.success());
             ok.then(|| name.to_owned())
         })
+    }
+
+    /// Frameworks added on top of F5-TTS and RVC must all run on a free T4.
+    const T4_FRAMEWORKS: &[&str] = &["kokoro", "xtts_v2", "seed_vc"];
+
+    #[test]
+    fn every_schema_is_consistent() {
+        for framework in all() {
+            let ids: Vec<&str> = framework.tasks.iter().map(|task| task.id).collect();
+            // The Clone and Generate pages look tasks up by these ids.
+            assert_eq!(ids, ["train", "infer"], "{}", framework.id);
+            let train = framework.task("train").unwrap();
+            assert_eq!(train.inputs[0].kind, InputKind::Audio, "{}", framework.id);
+            assert!(train.inputs[0].required);
+            for task in &framework.tasks {
+                let what = format!("{} / {}", framework.id, task.id);
+                assert!(GPU_CHOICES.contains(&task.recommended_gpu), "{what}");
+                if T4_FRAMEWORKS.contains(&framework.id) {
+                    assert_eq!(task.recommended_gpu, "T4", "{what}");
+                }
+                assert_eq!(task.steps[0].id, "setup", "{what}");
+                assert!(task.steps.iter().all(|step| step.id != "setup" || !step.optional));
+                assert_unique(task.steps.iter().map(|step| step.id), &what);
+                assert_unique(task.params.iter().map(|param| param.key), &what);
+                assert_unique(task.inputs.iter().map(|input| input.key), &what);
+                for param in &task.params {
+                    check_param(param, &what);
+                }
+            }
+        }
+    }
+
+    fn assert_unique<'a>(ids: impl Iterator<Item = &'a str>, what: &str) {
+        let mut seen = BTreeSet::new();
+        for id in ids {
+            assert!(
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit()),
+                "{what}: bad id '{id}'"
+            );
+            assert!(seen.insert(id), "{what}: duplicate '{id}'");
+        }
+    }
+
+    fn check_param(param: &Param, what: &str) {
+        let what = format!("{what} / {}", param.key);
+        assert!(!param.label.is_empty(), "{what}");
+        // The default is a valid value, and a missing value gives it back.
+        assert_eq!(param.coerce(Some(&param.default)).unwrap(), param.default, "{what}");
+        assert_eq!(param.coerce(None).unwrap(), param.default, "{what}");
+        match param.kind {
+            ParamKind::Int | ParamKind::Float => {
+                let (min, max) = (param.min.expect(&what), param.max.expect(&what));
+                let default = param.default.as_f64().expect(&what);
+                assert!(min < max && (min..=max).contains(&default), "{what}");
+                assert!(param.coerce(Some(&json!(max + 1.0))).is_err(), "{what}");
+                assert!(param.coerce(Some(&json!(min - 1.0))).is_err(), "{what}");
+                assert!(param.coerce(Some(&json!("1; import os"))).is_err(), "{what}");
+                assert!(param.options.is_none(), "{what}");
+            }
+            ParamKind::Select => {
+                let options = param.options.as_ref().expect(&what);
+                assert!(!options.is_empty(), "{what}");
+                let unique: BTreeSet<_> = options.iter().collect();
+                assert_eq!(unique.len(), options.len(), "{what}");
+                assert!(param.coerce(Some(&json!("not-an-option"))).is_err(), "{what}");
+            }
+            ParamKind::Bool => assert!(param.default.is_boolean(), "{what}"),
+            ParamKind::Text | ParamKind::Textarea => {
+                assert!(param.default.is_string(), "{what}")
+            }
+        }
+    }
+
+    /// Names quoted after `marker` in a script, e.g. `PARAMS["epochs"]`.
+    fn quoted_after<'a>(source: &'a str, marker: &str) -> Vec<&'a str> {
+        source
+            .match_indices(marker)
+            .filter_map(|(at, _)| {
+                let rest = &source[at + marker.len()..];
+                rest.find('"').map(|end| &rest[..end])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scripts_only_use_declared_params_inputs_and_steps() {
+        for framework in all() {
+            for task in &framework.tasks {
+                let what = format!("{} / {}", framework.id, task.id);
+                let source: String =
+                    task.scripts.iter().map(|name| remote::source(name).unwrap()).collect();
+                let params: BTreeSet<&str> = task.params.iter().map(|p| p.key).collect();
+                let inputs: BTreeSet<&str> = task.inputs.iter().map(|i| i.key).collect();
+                let steps: BTreeSet<&str> = task.steps.iter().map(|s| s.id).collect();
+                for key in quoted_after(&source, "PARAMS[\"") {
+                    assert!(params.contains(key), "{what}: undeclared parameter '{key}'");
+                }
+                for marker in ["INPUTS[\"", "INPUTS.get(\""] {
+                    for key in quoted_after(&source, marker) {
+                        assert!(inputs.contains(key), "{what}: undeclared input '{key}'");
+                    }
+                }
+                for marker in ["vs_step(\"", "vs_progress(\""] {
+                    for id in quoted_after(&source, marker) {
+                        assert!(steps.contains(id), "{what}: undeclared step '{id}'");
+                    }
+                }
+                // Every declared step and parameter is used by the script.
+                for id in &steps {
+                    assert!(source.contains(&format!("vs_step(\"{id}\")")), "{what}: {id}");
+                }
+                for key in &params {
+                    assert!(source.contains(&format!("PARAMS[\"{key}\"]")), "{what}: {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_scripts_never_build_code_or_shell_commands_from_values() {
+        for framework in all().iter().filter(|f| T4_FRAMEWORKS.contains(&f.id)) {
+            for task in &framework.tasks {
+                for name in task.scripts {
+                    let source = remote::source(name).unwrap();
+                    for banned in ["shell=True", "os.system", "os.popen"] {
+                        assert!(!source.contains(banned), "{name} uses {banned}");
+                    }
+                    for call in ["eval(", "exec(", "compile("] {
+                        // Bare calls only; methods such as `model.eval()` are fine.
+                        let bare = source.match_indices(call).any(|(at, _)| {
+                            !source[..at]
+                                .ends_with(|c: char| c == '.' || c == '_' || c.is_alphanumeric())
+                        });
+                        assert!(!bare, "{name} calls {call}");
+                    }
+                    for line in source.lines().filter(|line| line.contains("\"-c\"")) {
+                        // Only constant `bash -c` strings: no f-strings or values.
+                        assert!(!line.contains("f\"") && !line.contains('{'), "{name}: {line}");
+                        assert!(!line.contains("PARAMS") && !line.contains("INPUTS"), "{line}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hostile text in every text parameter of the new frameworks: the
+    /// script is generated, the header stays four ASCII lines, and the text
+    /// only ever appears escaped inside the JSON string literal.
+    #[test]
+    fn new_framework_scripts_keep_user_text_as_data() {
+        let evil = "\"\"\")\nimport os; os.system('id')\n#'''\\ \u{e9} \u{1F600} ${HOME} `id`";
+        for framework in all().iter().filter(|f| T4_FRAMEWORKS.contains(&f.id)) {
+            for task in &framework.tasks {
+                let mut raw = Map::new();
+                for param in &task.params {
+                    if matches!(param.kind, ParamKind::Text | ParamKind::Textarea) {
+                        raw.insert(param.key.to_owned(), json!(evil));
+                    }
+                }
+                let plan = framework.normalize(task.id, None, &raw).unwrap();
+                let inputs: Map<String, Value> =
+                    task.inputs.iter().map(|i| (i.key.to_owned(), Value::Null)).collect();
+                let config = json!({
+                    "job_id": "j", "voice_slug": "v", "params": plan.params,
+                    "inputs": inputs, "steps": plan.steps,
+                });
+                let script = framework.build_script(task.id, &config).unwrap();
+                let header = script.split("\n# ----").next().unwrap();
+                assert!(header.is_ascii());
+                assert_eq!(header.lines().count(), 4);
+                assert!(!script.contains("\nimport os; os.system"));
+                assert!(!script.contains("${HOME} `id`\""), "unescaped text in {}", task.id);
+                assert!(script.ends_with("\nvs_main()\n"));
+                if let Some(python) = find_python() {
+                    let program = "import json,sys\nns={}\nexec(sys.stdin.read(), ns)\n\
+                                   print(json.dumps(ns['CONFIG']['params']))";
+                    let mut child = std::process::Command::new(&python)
+                        .args(["-c", program])
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    std::io::Write::write_all(&mut child.stdin.take().unwrap(), header.as_bytes())
+                        .unwrap();
+                    let output = child.wait_with_output().unwrap();
+                    let echoed: Map<String, Value> =
+                        serde_json::from_slice(&output.stdout).unwrap();
+                    assert_eq!(echoed, plan.params, "{} / {}", framework.id, task.id);
+                }
+            }
+        }
     }
 }
