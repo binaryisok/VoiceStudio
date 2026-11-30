@@ -14,7 +14,7 @@ function Page() {
   if (app.bootError) {
     return (
       <Shell route={route}>
-        <div className="alert bad">
+        <div className="alert bad" role="alert">
           <b>VoiceStudio could not start.</b>
           <br />
           {app.bootError}
@@ -23,7 +23,12 @@ function Page() {
     );
   }
   let view;
-  if (!app.ready) view = <div className="boot">Starting VoiceStudio…</div>;
+  if (!app.ready)
+    view = (
+      <div className="boot" role="status">
+        Starting VoiceStudio…
+      </div>
+    );
   else
     switch (route.page) {
       case "generate":
