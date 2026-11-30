@@ -4,16 +4,20 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
+# One run per branch or PR. A new push cancels the superseded run, except on
+# main, where every commit keeps its own result.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: short
 
 defaults:
   run:
@@ -27,6 +31,7 @@ jobs:
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -40,9 +45,13 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # PRs restore the cache but only main writes it, so branches do not evict
+      # each other's entries from the 10 GB repository quota.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # 	auri::generate_context! embeds the built frontend, so the folder must exist
+      # tauri::generate_context! embeds the built frontend, so the folder must exist
       # before the app crate compiles. The frontend job replaces this stub with the real build.
       - name: Frontend placeholder
         run: |
@@ -52,12 +61,12 @@ jobs:
       - name: clippy
         run: |
           set -o pipefail
-          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee ci-clippy.log
+          cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee ci-clippy.log
 
       - name: test
         run: |
           set -o pipefail
-          cargo test --workspace 2>&1 | tee ci-test.log
+          cargo test --workspace --locked 2>&1 | tee ci-test.log
 
       # Last, so one run reports compile, lint and test results before style.
       - name: rustfmt
@@ -71,9 +80,31 @@ jobs:
           bash .github/scripts/surface.sh "clippy (${{ matrix.os }})" ci-clippy.log
           bash .github/scripts/surface.sh "test (${{ matrix.os }})" ci-test.log
 
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Fails on published vulnerabilities in Cargo.lock. Unmaintained and
+      # unsound notices (mostly the Linux GTK/D-Bus stack under Tauri) are
+      # printed as warnings and do not fail the job.
+      - name: cargo audit
+        run: cargo audit
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Only what ships in the app bundle; dev tooling advisories do not reach users.
+      - name: npm audit (runtime dependencies)
+        run: npm audit --omit=dev --audit-level=high
+
   remote-scripts:
     name: remote scripts (python)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -88,13 +119,14 @@ jobs:
   frontend:
     name: frontend (typecheck, test, build)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
       - run: npm run build

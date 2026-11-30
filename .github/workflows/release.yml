@@ -11,6 +11,15 @@ on:
 permissions:
   contents: write
 
+# Never cancel a release half way: a second run for the same ref waits.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     name: build (${{ matrix.name }})
@@ -22,8 +31,19 @@ jobs:
           - { name: Linux, os: ubuntu-22.04, args: '' }
           - { name: macOS (Apple silicon), os: macos-latest, args: '--target aarch64-apple-darwin' }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+
+      # A tag must match the app version, or the installers carry the wrong number.
+      - name: Check the tag matches the app version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ] && [[ "${GITHUB_REF_NAME#v}" != "$version"-* ]]; then
+            echo "::error title=version mismatch::tag $GITHUB_REF_NAME does not match tauri.conf.json version $version"
+            exit 1
+          fi
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -44,7 +64,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - run: npm ci --no-audit --no-fund
 
       - uses: tauri-apps/tauri-action@v0
         env:
