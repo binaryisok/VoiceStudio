@@ -223,6 +223,7 @@ impl JobManager {
             finished_at: None,
             log_lines: 0,
             progress: 0.0,
+            quality: None,
         };
         job.refresh_progress();
 

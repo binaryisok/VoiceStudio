@@ -11,6 +11,7 @@ pub fn source(name: &str) -> Option<&'static str> {
         "rvc_common.py" => include_str!("../remote/rvc_common.py"),
         "rvc_train.py" => include_str!("../remote/rvc_train.py"),
         "rvc_infer.py" => include_str!("../remote/rvc_infer.py"),
+        "dataprep.py" => include_str!("../remote/dataprep.py"),
         _ => return None,
     })
 }

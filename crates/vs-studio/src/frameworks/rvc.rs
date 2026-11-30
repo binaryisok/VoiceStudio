@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use super::{Framework, Input, InputKind, Param, ParamKind, Step, Task};
+use super::{dataprep, Framework, Input, InputKind, Param, ParamKind, Step, Task};
 
 const F0_METHODS: &[&str] = &["rmvpe", "crepe", "fcpe"];
 
@@ -17,7 +17,7 @@ fn train() -> Task {
         id: "train",
         label: "Train voice model",
         description: "Train an RVC voice-conversion model (Applio). Works with 5-30 min of clean speech or singing.",
-        scripts: &["rvc_common.py", "rvc_train.py"],
+        scripts: &["rvc_common.py", dataprep::SCRIPT, "rvc_train.py"],
         recommended_gpu: "T4",
         eta: "~30-90 min on T4 for 200 epochs",
         inputs: vec![Input::new(
@@ -30,15 +30,27 @@ fn train() -> Task {
             Step::new("setup", "Install Applio", "Clone Applio, install deps and pretrained models."),
             Step::new("isolate_vocals", "Isolate vocals (Demucs)", "Remove music/background first.")
                 .optional(false),
+            dataprep::denoise(),
             Step::new(
                 "prepare_dataset",
                 "Prepare dataset",
                 "Convert to mono WAV at the training sample rate.",
             ),
+            dataprep::slice_silence(),
+            Step::new(
+                "transcribe",
+                "Transcribe (Whisper)",
+                "Save faster-whisper transcripts of the training audio for review.",
+            )
+            .optional(false),
             Step::new("preprocess", "Slice audio", "Applio cuts the audio into training segments."),
             Step::new("extract", "Extract features", "Pitch (F0) and ContentVec embeddings."),
             Step::new("train", "Train", "Train the generator and build the retrieval index."),
             Step::new("package", "Package model", "Zip .pth weights and .index for download."),
+            dataprep::quality_report(
+                "Convert an excerpt of the training audio, then score speaker similarity \
+                 (ECAPA embeddings) and Whisper word error rate against the original.",
+            ),
         ],
         params: vec![
             Param::new("epochs", "Epochs", ParamKind::Int, json!(200)).range(1.0, 10_000.0),
@@ -53,7 +65,13 @@ fn train() -> Task {
             Param::new("loudnorm", "Loudness-normalize input", ParamKind::Bool, json!(true))
                 .advanced(),
             version(),
-        ],
+        ]
+        .into_iter()
+        .chain(dataprep::denoise_params())
+        .chain(dataprep::slicing_params())
+        .chain(dataprep::clip_length_params())
+        .chain(dataprep::whisper_params("Used by the transcription and quality report steps."))
+        .collect(),
     }
 }
 

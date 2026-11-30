@@ -88,6 +88,19 @@ export interface Artifact {
   downloaded: boolean;
 }
 
+/** Post-training scores from the optional "quality_report" step. */
+export interface QualityReport {
+  speakerSimilarity: number | null;
+  errorRate: number | null;
+  errorUnit: "word" | "character" | null;
+  referenceText: string | null;
+  transcript: string | null;
+  speakerModel: string | null;
+  asrModel: string | null;
+  referenceClips: number;
+  errors: string[];
+}
+
 export interface Job {
   id: string;
   name: string;
@@ -112,6 +125,7 @@ export interface Job {
   logLines: number;
   voiceSlug: string;
   progress: number;
+  quality?: QualityReport | null;
 }
 
 export interface LogChunk {

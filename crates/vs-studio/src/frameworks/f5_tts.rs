@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use super::{Framework, Input, InputKind, Param, ParamKind, Step, Task};
+use super::{dataprep, Framework, Input, InputKind, Param, ParamKind, Step, Task};
 
 fn version() -> Param {
     Param::new("f5_version", "F5-TTS git tag/branch", ParamKind::Select, json!("1.2.0"))
@@ -17,7 +17,7 @@ fn train() -> Task {
         label: "Fine-tune voice",
         description:
             "Fine-tune F5TTS_v1_Base on your recordings. Best with 10-60 min of clean speech.",
-        scripts: &["f5_tts_train.py"],
+        scripts: &[dataprep::SCRIPT, "f5_tts_train.py"],
         recommended_gpu: "A100",
         eta: "~20-60 min on A100/G4, several hours on T4",
         inputs: vec![Input::new(
@@ -38,15 +38,18 @@ fn train() -> Task {
                 "Strip music and background noise before training.",
             )
             .optional(false),
+            dataprep::denoise(),
             Step::new(
                 "normalize",
                 "Normalize audio",
                 "24 kHz mono, loudness-normalized to -16 LUFS.",
             ),
+            dataprep::slice_silence(),
             Step::new(
                 "transcribe",
                 "Slice & transcribe",
-                "Whisper + VAD cut the audio into 2-15 s clips with text.",
+                "Whisper (faster-whisper) transcribes the clips. Without silence slicing, \
+                 Whisper + VAD also cut the audio into 2-15 s clips.",
             ),
             Step::new("prepare", "Build dataset", "Pack clips into F5-TTS Arrow format."),
             Step::new("train", "Fine-tune", "Train with mixed precision (bf16 where supported)."),
@@ -56,6 +59,10 @@ fn train() -> Task {
                 "package",
                 "Package model",
                 "Zip weights, vocab and a reference clip for download.",
+            ),
+            dataprep::quality_report(
+                "Score the test sentence: speaker similarity to the training clips (ECAPA \
+                 embeddings) and Whisper word error rate against the text.",
             ),
         ],
         params: vec![
@@ -84,25 +91,13 @@ fn train() -> Task {
                 .range(0.0, 1024.0)
                 .advanced()
                 .help("0 = choose from GPU memory."),
-            Param::new("language", "Transcription language", ParamKind::Select, json!("auto"))
-                .options(&[
-                    "auto", "en", "zh", "hi", "es", "fr", "de", "ja", "ko", "pt", "ru", "it",
-                ])
-                .help("F5TTS_v1_Base was pre-trained on English and Chinese."),
-            Param::new(
-                "whisper_model",
-                "Whisper model",
-                ParamKind::Select,
-                json!("large-v3-turbo"),
-            )
-            .options(&["large-v3-turbo", "large-v3", "medium", "small"])
-            .advanced(),
-            Param::new("min_clip_seconds", "Min clip length (s)", ParamKind::Float, json!(2.0))
-                .range(0.5, 10.0)
-                .advanced(),
-            Param::new("max_clip_seconds", "Max clip length (s)", ParamKind::Float, json!(15.0))
-                .range(3.0, 30.0)
-                .advanced(),
+        ]
+        .into_iter()
+        .chain(dataprep::whisper_params("F5TTS_v1_Base was pre-trained on English and Chinese."))
+        .chain(dataprep::clip_length_params())
+        .chain(dataprep::denoise_params())
+        .chain(dataprep::slicing_params())
+        .chain([
             Param::new(
                 "sample_text",
                 "Test sentence",
@@ -113,7 +108,8 @@ fn train() -> Task {
                 .advanced()
                 .help("Halves the download size; quality is unchanged for inference."),
             version(),
-        ],
+        ])
+        .collect(),
     }
 }
 

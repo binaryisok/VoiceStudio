@@ -12,8 +12,15 @@ VoiceStudio is a desktop app (Rust + Tauri v2) with a Python backend. It trains 
 
 | Framework | Train | Inference | Optional steps |
 |---|---|---|---|
-| **F5-TTS** (`SWivid/F5-TTS` 1.2.0, `F5TTS_v1_Base`) | Fine-tune on your recordings (pipeline from `NoteBook/F5_TTS_G4_Voice_Cloning.ipynb`) | Text-to-speech with a trained voice, or zero-shot from a 5–12 s clip | Demucs vocal isolation, test sample |
-| **RVC** (Applio 3.7.2) | Train a voice-conversion model + retrieval index | Convert a recording or song into the voice | Demucs vocal isolation |
+| **F5-TTS** (`SWivid/F5-TTS` 1.2.0, `F5TTS_v1_Base`) | Fine-tune on your recordings (pipeline from `NoteBook/F5_TTS_G4_Voice_Cloning.ipynb`) | Text-to-speech with a trained voice, or zero-shot from a 5–12 s clip | Demucs vocal isolation, denoise, slicing on silence, test sample, quality report |
+| **RVC** (Applio 3.7.2) | Train a voice-conversion model + retrieval index | Convert a recording or song into the voice | Demucs vocal isolation (train and convert); denoise, slicing on silence, Whisper transcripts, quality report (train) |
+
+The data-prep and quality steps are shared by the training tasks (`crates/vs-studio/src/frameworks/dataprep.rs`, Colab side in `crates/vs-studio/remote/dataprep.py`):
+
+- **Denoise**: spectral-gating noise reduction ([noisereduce](https://github.com/timsainb/noisereduce)).
+- **Slice on silence**: cuts the recording at pauses (threshold in dBFS, minimum pause, clip length limits). For F5-TTS, Whisper then transcribes each clip instead of choosing the cut points itself.
+- **Transcribe**: faster-whisper transcripts. Always on for F5-TTS; optional for RVC, where it saves `transcripts.csv`.
+- **Quality report**: runs after the model is packaged and never fails the job. It scores a generated clip (the F5-TTS test sentence, or an RVC conversion of a training excerpt) by speaker similarity to the training clips (cosine of SpeechBrain ECAPA embeddings) and Whisper word error rate (character error rate for Chinese, Japanese and Korean). The scores appear on the job page and in `quality_report.json`.
 
 To add a framework, create a `Framework` in `backend/voicestudio_backend/frameworks/` (it declares steps, parameters and inputs, and the UI renders them automatically) and a script in `frameworks/remote/`.
 

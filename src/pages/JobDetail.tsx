@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AudioArtifact } from "../components/AudioArtifact";
+import { QualityReportCard } from "../components/QualityReport";
 import { api } from "../lib/api";
 import { useApp } from "../lib/app";
 import { fmtBytes, fmtDur } from "../lib/format";
@@ -213,6 +214,8 @@ export function JobDetailPage({ id }: { id: string }) {
               </div>
             ))}
           </div>
+
+          {job.quality && <QualityReportCard report={job.quality} />}
 
           <div className="card" style={{ padding: 20 }}>
             <dl className="kv">

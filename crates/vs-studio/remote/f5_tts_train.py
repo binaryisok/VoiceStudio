@@ -20,16 +20,6 @@ def _auto_hparams(gpu):
     return {"whisper_batch": 8, "batch_frames": 4800, "max_samples": 16}  # T4 16 GB
 
 
-def _preload_cuda_libs():
-    # ctranslate2 (faster-whisper) needs the CUDA 12 cuBLAS / cuDNN shared libs.
-    import ctypes
-
-    for lib in ["libcublasLt.so.12", "libcublas.so.12", "libcudnn.so.9"]:
-        hits = glob.glob(f"/usr/local/lib/python3.*/dist-packages/nvidia/*/lib/{lib}")
-        if hits:
-            ctypes.CDLL(hits[0], mode=ctypes.RTLD_GLOBAL)
-
-
 def _setup():
     vs_ensure_ffmpeg()
     vs_git_clone("https://github.com/SWivid/F5-TTS.git", F5_DIR, PARAMS["f5_version"])
@@ -46,26 +36,51 @@ def _setup():
     open(trainer, "w").write(src)
 
 
+def _write_metadata(rows):
+    if len(rows) < 10:
+        raise RuntimeError(f"Only {len(rows)} usable clips found. Provide more (or cleaner) speech audio.")
+    with open(METADATA, "w", encoding="utf-8") as f:
+        f.write("audio_file|text\n")
+        for p, t, _ in rows:
+            f.write(f"{p}|{t.replace('|', ' ')}\n")
+    minutes = sum(r[2] for r in rows) / 60
+    vs_log(f"Wrote {len(rows)} clips ({minutes:.1f} min of speech)")
+
+
+def _slice_on_silence(clean_wav):
+    """Optional: cut clips at silences instead of at Whisper segment boundaries."""
+    shutil.rmtree(DATASET_DIR, ignore_errors=True)
+    return vs_slice_on_silence(clean_wav, WAV_DIR, VOICE, PARAMS["silence_threshold_db"],
+                               PARAMS["min_silence_seconds"], PARAMS["min_clip_seconds"],
+                               PARAMS["max_clip_seconds"])
+
+
+def _transcribe_clips(clips):
+    """Whisper transcript for each clip cut on silence."""
+    model = vs_whisper(PARAMS["whisper_model"])
+    texts, language = vs_transcribe_clips(model, [p for p, _ in clips], vs_language())
+    rows = [(p, t, d) for (p, d), t in zip(clips, texts) if t]
+    _write_metadata(rows)
+    del model
+    vs_free_gpu()
+    return rows, language
+
+
 def _transcribe_and_slice(clean_wav, gpu, hp):
     """Whisper large-v3-turbo + Silero VAD -> 2-15 s utterances with transcripts."""
     import librosa
     import soundfile as sf
-    from faster_whisper import BatchedInferencePipeline, WhisperModel
+    from faster_whisper import BatchedInferencePipeline
 
-    _preload_cuda_libs()
     shutil.rmtree(DATASET_DIR, ignore_errors=True)
     os.makedirs(WAV_DIR, exist_ok=True)
     audio16, _ = librosa.load(clean_wav, sr=16000, mono=True)
     full, sr = sf.read(clean_wav, dtype="int16")
     total = len(audio16) / 16000.0
 
-    model = WhisperModel(PARAMS["whisper_model"], device="cuda",
-                         compute_type="float16")
+    model = vs_whisper(PARAMS["whisper_model"])
     pipe = BatchedInferencePipeline(model=model)
-    lang = PARAMS["language"] or None
-    if lang == "auto":
-        lang = None
-    segments, info = pipe.transcribe(audio16, batch_size=hp["whisper_batch"], language=lang,
+    segments, info = pipe.transcribe(audio16, batch_size=hp["whisper_batch"], language=vs_language(),
                                      vad_filter=True, beam_size=5)
     vs_log(f"Detected language: {info.language}")
 
@@ -96,21 +111,10 @@ def _transcribe_and_slice(clean_wav, gpu, hp):
         path = f"{WAV_DIR}/{VOICE}_{i:05d}.wav"
         sf.write(path, full[a:b], sr, subtype="PCM_16")
         rows.append((os.path.abspath(path), c["text"], dur))
-    if len(rows) < 10:
-        raise RuntimeError(f"Only {len(rows)} usable clips found. Provide more (or cleaner) speech audio.")
-    with open(METADATA, "w", encoding="utf-8") as f:
-        f.write("audio_file|text\n")
-        for p, t, _ in rows:
-            f.write(f"{p}|{t.replace('|', ' ')}\n")
-    minutes = sum(r[2] for r in rows) / 60
-    vs_log(f"Wrote {len(rows)} clips ({minutes:.1f} min of speech)")
+    _write_metadata(rows)
     del model, pipe
-    import gc
-    import torch
-
-    gc.collect()
-    torch.cuda.empty_cache()
-    return rows
+    vs_free_gpu()
+    return rows, info.language
 
 
 def _pick_reference(rows):
@@ -141,6 +145,14 @@ def _export_weights(ckpt, dst, half):
     return dst
 
 
+def _render_sample(model_pt, vocab, ref_wav, ref_text, name):
+    vs_run(["f5-tts_infer-cli", "--model", "F5TTS_v1_Base", "--ckpt_file", model_pt,
+            "--vocab_file", vocab, "--ref_audio", ref_wav, "--ref_text", ref_text,
+            "--gen_text", PARAMS["sample_text"], "--output_dir", OUT,
+            "--output_file", name, "--nfe_step", "32"], cwd=F5_DIR)
+    return f"{OUT}/{name}"
+
+
 def vs_main():
     with vs_step("setup") as on:
         if on:
@@ -157,12 +169,24 @@ def vs_main():
         if on:
             audio = vs_isolate_vocals(audio)
 
+    with vs_step("denoise") as on:
+        if on:
+            audio = vs_denoise(audio, f"{WORK}/denoised.wav", 24000, PARAMS["denoise_strength"])
+
     clean = f"{WORK}/clean_24k.wav"
     with vs_step("normalize") as on:
         vs_to_wav(audio, clean, 24000, loudnorm=True)
 
+    clips = None
+    with vs_step("slice_silence") as on:
+        if on:
+            clips = _slice_on_silence(clean)
+
     with vs_step("transcribe"):
-        rows = _transcribe_and_slice(clean, gpu, hp)
+        if clips is None:
+            rows, language = _transcribe_and_slice(clean, gpu, hp)
+        else:
+            rows, language = _transcribe_clips(clips)
 
     data_dir = f"{F5_DIR}/data/{VOICE}_pinyin"
     with vs_step("prepare"):
@@ -196,10 +220,7 @@ def vs_main():
 
     with vs_step("sample") as on:
         if on:
-            vs_run(["f5-tts_infer-cli", "--model", "F5TTS_v1_Base", "--ckpt_file", model_pt,
-                    "--vocab_file", vocab, "--ref_audio", ref_wav, "--ref_text", ref_text,
-                    "--gen_text", PARAMS["sample_text"], "--output_dir", OUT,
-                    "--output_file", "sample.wav", "--nfe_step", "32"], cwd=F5_DIR)
+            _render_sample(model_pt, vocab, ref_wav, ref_text, "sample.wav")
             vs_artifact(f"{OUT}/sample.wav", "sample.wav", kind="audio")
 
     with vs_step("package"):
@@ -216,3 +237,13 @@ def vs_main():
             (f"{OUT}/ref.txt", "ref.txt"), (f"{OUT}/voicestudio.json", "voicestudio.json"),
         ])
         vs_artifact(zip_path, kind="model", primary=True)
+
+    # After packaging, so a failed check never costs the trained model.
+    with vs_best_effort("quality_report") as on:
+        if on:
+            sample = f"{OUT}/sample.wav"
+            if not os.path.exists(sample):
+                sample = _render_sample(model_pt, vocab, ref_wav, ref_text, "quality_sample.wav")
+                vs_artifact(sample, "quality_sample.wav", kind="audio")
+            vs_quality_report(sample, [r[0] for r in rows if r[0] != ref_wav],
+                              reference_text=PARAMS["sample_text"], language=language)
