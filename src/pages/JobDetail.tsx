@@ -52,8 +52,22 @@ export function JobDetailPage({ id }: { id: string }) {
     if (follow && el) el.scrollTop = el.scrollHeight;
   }, [lines, follow]);
 
-  if (error) return <div className="alert bad">{error}</div>;
-  if (!job) return <div className="boot">Loading job…</div>;
+  if (error)
+    return (
+      <div className="empty" role="alert">
+        <h3>Could not load this job</h3>
+        <p>{error}</p>
+        <a className="btn" href="#/jobs">
+          Back to the job queue
+        </a>
+      </div>
+    );
+  if (!job)
+    return (
+      <div className="boot" role="status">
+        Loading job…
+      </div>
+    );
 
   const fw = app.frameworks.find((f) => f.id === job.framework);
   const task = fw?.tasks.find((t) => t.id === job.task);

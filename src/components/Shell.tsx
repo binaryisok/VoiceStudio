@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { runningCount, useApp } from "../lib/app";
 import { go, type Route } from "../lib/route";
 
@@ -39,6 +39,15 @@ const NAV: { page: string; label: string; icon: string }[] = [
   },
 ];
 
+const isActive = (route: Route, page: string): boolean =>
+  route.page === page || (route.page === "job" && page === "jobs");
+
+/** Hash links drive the router, so move focus without changing the URL. */
+function skipToContent(e: MouseEvent<HTMLAnchorElement>): void {
+  e.preventDefault();
+  document.getElementById("content")?.focus();
+}
+
 export function Shell({ route, children }: { route: Route; children: ReactNode }) {
   const app = useApp();
   const connected = !!app.status?.connected;
@@ -48,6 +57,9 @@ export function Shell({ route, children }: { route: Route; children: ReactNode }
 
   return (
     <>
+      <a className="skip-link" href="#content" onClick={skipToContent}>
+        Skip to content
+      </a>
       <aside className="sidebar">
         <div>
           <div className="brand">
@@ -72,18 +84,15 @@ export function Shell({ route, children }: { route: Route; children: ReactNode }
             </span>
             <span>{app.settings.defaultGpu} GPU</span>
           </div>
-          <nav>
+          <nav aria-label="Main">
             {NAV.map((item) => (
               <a
                 key={item.page}
                 href={`#/${item.page}`}
-                className={
-                  route.page === item.page || (route.page === "job" && item.page === "jobs")
-                    ? "active"
-                    : ""
-                }
+                className={isActive(route, item.page) ? "active" : ""}
+                aria-current={isActive(route, item.page) ? "page" : undefined}
               >
-                <svg viewBox="0 0 24 24">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d={item.icon} strokeLinecap="round" strokeLinejoin="round" />
                   {item.page === "settings" && <path d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />}
                 </svg>
@@ -153,12 +162,14 @@ export function Shell({ route, children }: { route: Route; children: ReactNode }
             </button>
           </div>
         </header>
-        <div className="content">{children}</div>
+        <div className="content" id="content" tabIndex={-1}>
+          {children}
+        </div>
       </main>
 
-      <div className="toast-wrap">
+      <div className="toast-wrap" role="status" aria-live="polite">
         {app.toasts.map((t) => (
-          <div key={t.id} className={`toast${t.bad ? " bad" : ""}`}>
+          <div key={t.id} className={`toast${t.bad ? " bad" : ""}`} role={t.bad ? "alert" : undefined}>
             {t.text}
           </div>
         ))}
@@ -166,7 +177,7 @@ export function Shell({ route, children }: { route: Route; children: ReactNode }
 
       {app.connecting && (
         <div className="modal-bg">
-          <div className="modal" role="dialog" aria-label="Connect Google">
+          <div className="modal" role="dialog" aria-modal="true" aria-label="Connect Google">
             <h2>Connect your Google account</h2>
             <p className="lead">
               Finish signing in in your browser. VoiceStudio keeps the sign-in in your OS keychain
