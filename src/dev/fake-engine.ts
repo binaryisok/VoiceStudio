@@ -53,6 +53,7 @@ export const FAKE_FRAMEWORKS: Framework[] = [
           step("isolate_vocals", "Isolate vocals", true, false),
           step("transcribe", "Transcribe"),
           step("train", "Fine-tune"),
+          step("quality_report", "Quality report", true, false),
         ],
         params: [
           param({ key: "epochs", label: "Epochs", type: "int", default: 20, min: 1, max: 500 }),
@@ -238,6 +239,19 @@ function advance(job: Job): void {
     job.phase = "Done";
     job.progress = 1;
     job.finishedAt = now();
+    if (job.steps.some((s) => s.id === "quality_report")) {
+      job.quality = {
+        speakerSimilarity: 0.82,
+        errorRate: 0.06,
+        errorUnit: "word",
+        referenceText: "Hello! This is my cloned voice.",
+        transcript: "Hello, this is my cloned voice.",
+        speakerModel: "speechbrain/spkrec-ecapa-voxceleb",
+        asrModel: "large-v3-turbo",
+        referenceClips: 8,
+        errors: [],
+      };
+    }
     job.artifacts =
       job.task === "train"
         ? [

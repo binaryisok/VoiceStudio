@@ -10,7 +10,7 @@ pub mod remote;
 pub mod runner;
 
 pub use colab_runner::ColabRunner;
-pub use job::{Artifact, Job, JobState, StepState, StepStatus};
+pub use job::{Artifact, Job, JobState, QualityReport, StepState, StepStatus};
 pub use manager::{CreateJob, EventSink, InputSource, JobEvent, JobManager, JobOptions, LogChunk};
 pub use runner::{ExecOutcome, LineSink, Provisioned, Runner};
 

@@ -21,6 +21,13 @@ VoiceStudio is a native desktop app written in Rust (Tauri v2) with a React fron
 | **XTTS-v2** (`coqui-tts` 0.28.0) | Fine-tune the XTTS-v2 GPT on your recordings | Multilingual text-to-speech with a trained voice, or zero-shot from a 6–30 s clip | Demucs vocal isolation, test sample |
 | **Seed-VC** (`Plachtaa/seed-vc`, pinned commit) | Fine-tune the diffusion transformer (speech or singing model) | Convert a recording or song, zero-shot from a 1–25 s clip or with a trained voice | Demucs vocal isolation |
 
+The data-prep and quality steps are shared by the training tasks (`crates/vs-studio/src/frameworks/dataprep.rs`, Colab side in `crates/vs-studio/remote/dataprep.py`):
+
+- **Denoise**: spectral-gating noise reduction ([noisereduce](https://github.com/timsainb/noisereduce)).
+- **Slice on silence**: cuts the recording at pauses (threshold in dBFS, minimum pause, clip length limits). For F5-TTS, Whisper then transcribes each clip instead of choosing the cut points itself.
+- **Transcribe**: faster-whisper transcripts. Always on for F5-TTS; optional for RVC, where it saves `transcripts.csv`.
+- **Quality report**: runs after the model is packaged and never fails the job. It scores a generated clip (the F5-TTS test sentence, or an RVC conversion of a training excerpt) by speaker similarity to the training clips (cosine of SpeechBrain ECAPA embeddings) and Whisper word error rate (character error rate for Chinese, Japanese and Korean). The scores appear on the job page and in `quality_report.json`.
+
 All three new frameworks run on a free-tier T4. XTTS-v2 weights are under the Coqui Public Model License (non-commercial use only).
 
 The upstream version of each framework (git tag or `main`) is a job parameter.

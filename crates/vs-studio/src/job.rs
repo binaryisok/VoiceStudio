@@ -72,6 +72,61 @@ pub struct Artifact {
     pub downloaded: bool,
 }
 
+/// Post-training quality scores from the optional `quality_report` step.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QualityReport {
+    /// Cosine similarity of speaker embeddings, generated audio vs. training clips (-1..=1).
+    pub speaker_similarity: Option<f64>,
+    /// Edit distance over reference length (0 = perfect, can exceed 1).
+    pub error_rate: Option<f64>,
+    /// `"word"` (WER) or `"character"` (CER, for scripts without spaces).
+    pub error_unit: Option<String>,
+    pub reference_text: Option<String>,
+    pub transcript: Option<String>,
+    pub speaker_model: Option<String>,
+    pub asr_model: Option<String>,
+    /// Training clips the speaker embedding was averaged over.
+    pub reference_clips: u64,
+    /// Metrics that could not be computed, and why.
+    pub errors: Vec<String>,
+}
+
+const MAX_REPORT_TEXT: usize = 2_000;
+const MAX_REPORT_ERRORS: usize = 8;
+
+impl QualityReport {
+    /// Read a report sent by the VM, keeping only sane values.
+    fn from_marker(report: &Value) -> Self {
+        let text = |key: &str| {
+            report
+                .get(key)
+                .and_then(Value::as_str)
+                .map(|t| t.chars().take(MAX_REPORT_TEXT).collect())
+        };
+        let number = |key: &str| report.get(key).and_then(Value::as_f64).filter(|n| n.is_finite());
+        Self {
+            speaker_similarity: number("speakerSimilarity").map(|n| n.clamp(-1.0, 1.0)),
+            error_rate: number("errorRate").filter(|n| *n >= 0.0),
+            error_unit: text("errorUnit").filter(|unit| unit == "word" || unit == "character"),
+            reference_text: text("referenceText"),
+            transcript: text("transcript"),
+            speaker_model: text("speakerModel"),
+            asr_model: text("asrModel"),
+            reference_clips: report.get("referenceClips").and_then(Value::as_u64).unwrap_or(0),
+            errors: report
+                .get("errors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .take(MAX_REPORT_ERRORS)
+                .map(|e| e.chars().take(MAX_REPORT_TEXT).collect())
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
@@ -105,6 +160,9 @@ pub struct Job {
     pub voice_slug: String,
     /// 0..=1, refreshed whenever the job changes.
     pub progress: f64,
+    /// Set by the optional quality report step. Absent in older job files.
+    #[serde(default)]
+    pub quality: Option<QualityReport>,
 }
 
 impl Job {
@@ -177,6 +235,10 @@ impl Job {
                 self.gpu_info = Some(info);
                 true
             }
+            Marker::Quality(report) => {
+                self.quality = Some(*report);
+                true
+            }
         }
     }
 }
@@ -188,6 +250,7 @@ pub enum Marker {
     Progress { id: String, value: f64 },
     Artifact(Artifact),
     Gpu(Value),
+    Quality(Box<QualityReport>),
 }
 
 /// The marker payload in a line of VM output, if the line carries one.
@@ -224,6 +287,10 @@ pub fn parse_marker(payload: &str) -> Option<Marker> {
             }))
         }
         "info" => event.get("gpu").cloned().map(Marker::Gpu),
+        "quality" => event
+            .get("report")
+            .filter(|report| report.is_object())
+            .map(|report| Marker::Quality(Box::new(QualityReport::from_marker(report)))),
         _ => None,
     }
 }
@@ -260,6 +327,7 @@ mod tests {
             log_lines: 0,
             voice_slug: "voice".into(),
             progress: 0.0,
+            quality: None,
         }
     }
 
@@ -319,6 +387,55 @@ mod tests {
         // Unknown step ids are ignored.
         let marker = parse_marker(r#"{"type":"step","id":"zzz","status":"done"}"#).unwrap();
         assert!(!job.apply(marker));
+    }
+
+    #[test]
+    fn quality_marker_sets_a_sanitized_report() {
+        let mut job = job(steps());
+        let payload = json!({
+            "type": "quality",
+            "report": {
+                "speakerSimilarity": 1.7,
+                "errorRate": 0.125,
+                "errorUnit": "word",
+                "referenceText": "hello world",
+                "transcript": "x".repeat(MAX_REPORT_TEXT + 50),
+                "speakerModel": "speechbrain/spkrec-ecapa-voxceleb",
+                "referenceClips": 8,
+                "errors": ["a", 3, "b"],
+                "extra": true,
+            }
+        });
+        let marker = parse_marker(&payload.to_string()).unwrap();
+        assert!(job.apply(marker), "reports are persisted");
+        let report = job.quality.as_ref().unwrap();
+        assert_eq!(report.speaker_similarity, Some(1.0));
+        assert_eq!(report.error_rate, Some(0.125));
+        assert_eq!(report.error_unit.as_deref(), Some("word"));
+        assert_eq!(report.transcript.as_ref().unwrap().chars().count(), MAX_REPORT_TEXT);
+        assert_eq!(report.asr_model, None);
+        assert_eq!(report.reference_clips, 8);
+        assert_eq!(report.errors, ["a", "b"]);
+
+        let bad = r#"{"type":"quality","report":{"errorRate":-1,"errorUnit":"<b>","speakerSimilarity":"high"}}"#;
+        job.apply(parse_marker(bad).unwrap());
+        let report = job.quality.as_ref().unwrap();
+        assert_eq!((report.error_rate, report.error_unit.as_deref()), (None, None));
+        assert_eq!(report.speaker_similarity, None);
+
+        assert!(parse_marker(r#"{"type":"quality"}"#).is_none());
+        assert!(parse_marker(r#"{"type":"quality","report":[1]}"#).is_none());
+
+        let value = serde_json::to_value(&job).unwrap();
+        assert_eq!(value["quality"]["errors"], json!([]));
+        assert!(value["quality"].get("speakerSimilarity").is_some());
+    }
+
+    #[test]
+    fn job_files_without_a_quality_report_still_load() {
+        let mut value = serde_json::to_value(job(steps())).unwrap();
+        value.as_object_mut().unwrap().remove("quality");
+        assert_eq!(serde_json::from_value::<Job>(value).unwrap().quality, None);
     }
 
     #[test]

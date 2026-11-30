@@ -12,6 +12,7 @@ use vs_engine::{Error, Result};
 
 use crate::remote;
 
+mod dataprep;
 mod f5_tts;
 mod kokoro;
 mod rvc;
@@ -423,12 +424,17 @@ mod tests {
         let train = framework.task("train").unwrap();
         let optional: Vec<&str> =
             train.steps.iter().filter(|step| step.optional).map(|step| step.id).collect();
-        assert_eq!(optional, ["isolate_vocals", "sample"]);
+        assert_eq!(
+            optional,
+            ["isolate_vocals", "denoise", "slice_silence", "sample", "quality_report"]
+        );
 
-        // Defaults: the test sample is on, vocal isolation is off.
+        // Defaults: the test sample is on; isolation and the data-prep extras are off.
         let plan = framework.normalize("train", None, &Map::new()).unwrap();
         assert!(plan.steps.contains(&"sample".to_owned()));
-        assert!(!plan.steps.contains(&"isolate_vocals".to_owned()));
+        for off in ["isolate_vocals", "denoise", "slice_silence", "quality_report"] {
+            assert!(!plan.steps.contains(&off.to_owned()), "{off}");
+        }
 
         // An explicit list opts in to isolation and out of the sample.
         let chosen = ["isolate_vocals".to_owned()];
@@ -436,6 +442,74 @@ mod tests {
         assert!(plan.steps.contains(&"isolate_vocals".to_owned()));
         assert!(!plan.steps.contains(&"sample".to_owned()));
         assert!(plan.steps.contains(&"train".to_owned()));
+    }
+
+    #[test]
+    fn data_prep_steps_run_in_pipeline_order() {
+        let all_on = |framework: &Framework| -> Vec<String> {
+            let task = framework.task("train").unwrap();
+            let ids: Vec<String> = task.steps.iter().map(|step| step.id.to_owned()).collect();
+            framework.normalize("train", Some(&ids), &Map::new()).unwrap().steps
+        };
+        let position = |steps: &[String], id: &str| steps.iter().position(|s| s == id).unwrap();
+
+        let f5 = all_on(get("f5_tts").unwrap());
+        assert!(position(&f5, "denoise") < position(&f5, "normalize"));
+        assert!(position(&f5, "normalize") < position(&f5, "slice_silence"));
+        assert!(position(&f5, "slice_silence") < position(&f5, "transcribe"));
+        // The report scores the packaged model, so it never risks the download.
+        assert_eq!(f5.last().map(String::as_str), Some("quality_report"));
+
+        let rvc = all_on(get("rvc").unwrap());
+        assert!(position(&rvc, "denoise") < position(&rvc, "prepare_dataset"));
+        assert!(position(&rvc, "prepare_dataset") < position(&rvc, "slice_silence"));
+        assert!(position(&rvc, "slice_silence") < position(&rvc, "transcribe"));
+        assert!(position(&rvc, "transcribe") < position(&rvc, "preprocess"));
+        assert_eq!(rvc.last().map(String::as_str), Some("quality_report"));
+        let rvc_train = get("rvc").unwrap().task("train").unwrap();
+        for id in ["denoise", "slice_silence", "transcribe", "quality_report"] {
+            let step = rvc_train.steps.iter().find(|step| step.id == id).unwrap();
+            assert!(step.optional && !step.default, "{id}");
+        }
+    }
+
+    #[test]
+    fn data_prep_params_and_scripts() {
+        for id in ["f5_tts", "rvc"] {
+            let framework = get(id).unwrap();
+            let task = framework.task("train").unwrap();
+            assert!(task.scripts.contains(&dataprep::SCRIPT), "{id}");
+            let plan = framework.normalize("train", None, &Map::new()).unwrap();
+            assert_eq!(plan.params["denoise_strength"], json!(0.8));
+            assert_eq!(plan.params["silence_threshold_db"], json!(-40.0));
+            assert_eq!(plan.params["min_silence_seconds"], json!(0.3));
+            assert_eq!(plan.params["whisper_model"], json!("large-v3-turbo"));
+            assert_eq!(plan.params["language"], json!("auto"));
+            assert_eq!(plan.params["max_clip_seconds"], json!(15.0));
+            for bad in [
+                json!({"denoise_strength": 0.0}),
+                json!({"silence_threshold_db": 0}),
+                json!({"whisper_model": "tiny"}),
+            ] {
+                assert!(framework.normalize("train", None, &params(bad.clone())).is_err(), "{bad}");
+            }
+            let script = framework.build_script("train", &config("x")).unwrap();
+            for helper in ["def vs_denoise(", "def vs_slice_on_silence(", "def vs_quality_report("]
+            {
+                assert!(script.contains(helper), "{id}: {helper}");
+            }
+            // Shared helpers come before the task script that calls them.
+            assert!(
+                script.find("class vs_best_effort").unwrap() < script.find("def vs_main").unwrap()
+            );
+        }
+        // Parameter keys stay unique once the shared ones are mixed in.
+        for framework in all() {
+            for task in &framework.tasks {
+                let keys: BTreeSet<&str> = task.params.iter().map(|param| param.key).collect();
+                assert_eq!(keys.len(), task.params.len(), "{} / {}", framework.id, task.id);
+            }
+        }
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub fn source(name: &str) -> Option<&'static str> {
         "seed_vc_common.py" => include_str!("../remote/seed_vc_common.py"),
         "seed_vc_train.py" => include_str!("../remote/seed_vc_train.py"),
         "seed_vc_infer.py" => include_str!("../remote/seed_vc_infer.py"),
+        "dataprep.py" => include_str!("../remote/dataprep.py"),
         _ => return None,
     })
 }

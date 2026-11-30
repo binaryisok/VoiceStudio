@@ -24,7 +24,8 @@ os.makedirs(WORK, exist_ok=True)
 os.makedirs(OUT, exist_ok=True)
 
 
-def vs_emit(kind, **data):
+def vs_emit(kind, /, **data):
+    # Positional-only, so events may carry their own `kind` field (artifacts do).
     data["type"] = kind
     print("@@VS " + json.dumps(data), flush=True)
 
