@@ -755,7 +755,11 @@ mod tests {
                     );
                 }
                 for key in &params {
-                    assert!(source.contains(&format!("PARAMS[\"{key}\"]")), "{what}: {key}");
+                    assert!(
+                        source.contains(&format!("PARAMS[\"{key}\"]"))
+                            || source.contains(&format!("PARAMS.get(\"{key}\")")),
+                        "{what}: {key}"
+                    );
                 }
             }
         }
