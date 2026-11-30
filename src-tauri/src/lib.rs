@@ -95,10 +95,15 @@ pub fn run() {
         .setup(|app| {
             let state = build_state(app.handle())?;
             let engine = state.engine.clone();
+            let jobs = state.jobs.clone();
             app.manage(state);
             log::info!("VoiceStudio {} started", vs_engine::VERSION);
-            // Reconnect to runtimes that survived the last session.
-            tauri::async_runtime::spawn(async move { engine.resume().await });
+            // Reconnect to runtimes that survived the last session, then release
+            // the VMs of jobs that the last session left unfinished.
+            tauri::async_runtime::spawn(async move {
+                engine.resume().await;
+                jobs.recover().await;
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -118,6 +123,7 @@ pub fn run() {
             commands::job_logs,
             commands::job_create,
             commands::job_cancel,
+            commands::job_retry_downloads,
             commands::job_delete,
             commands::voices_list,
             commands::pick_file,

@@ -142,6 +142,10 @@ async fn unassign(
     if !xsrf.is_some_and(|token| mock.xsrf_tokens.remove(token)) {
         return (StatusCode::FORBIDDEN, "missing or stale XSRF token").into_response();
     }
+    if mock.fail_unassigns > 0 {
+        mock.fail_unassigns -= 1;
+        return (StatusCode::SERVICE_UNAVAILABLE, "backend unavailable").into_response();
+    }
     let before = mock.assignments.len();
     mock.assignments.retain(|assignment| assignment.endpoint != endpoint);
     if mock.assignments.len() == before {
